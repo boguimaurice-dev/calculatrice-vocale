@@ -521,6 +521,22 @@
       }
     }
 
+    @media (max-width: 480px) {
+      .header {
+        flex-wrap: wrap;
+        row-gap: 12px;
+      }
+
+      .header h1 {
+        flex: 1 0 100%;
+      }
+
+      .header-controls {
+        width: 100%;
+        justify-content: flex-end;
+      }
+    }
+
     @media (max-width: 400px) {
       .calculator { padding: 14px; }
       button.calc-btn { height: 52px; font-size: 1.05rem; }
@@ -978,7 +994,15 @@
         .replace(/\bvirgule\b/gi, '.')
         .replace(/\bpoint\b/gi, '.');
 
+      // Normalise les symboles que la reconnaissance vocale peut renvoyer.
+      // Sans cela, le filtre ci-dessous supprimait « × » et collait les opérandes
+      // (par exemple « 850 × 5 » devenait « 8505 »).
       processed = processed
+        .replace(/[×✕✖⋅·]/g, '*')
+        .replace(/[÷∕⁄]/g, '/')
+        .replace(/[−–—]/g, '-')
+        .replace(/\bx\b/gi, '*')
+        .replace(/([0-9.)])x(?=[0-9(])/gi, '$1*')
         .replace(/[^0-9+\-*/().%\sMath.sqrtlogsincotanPIE]/g, '')
         .replace(/\s+/g, '');
 
