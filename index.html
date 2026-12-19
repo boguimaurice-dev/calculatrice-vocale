@@ -655,7 +655,9 @@
       <h3>🎤 Commandes vocales</h3>
       <code>cinq plus trois</code> · <code>racine de seize</code><br>
       <code>sinus de trente</code> · <code>log de cent</code><br>
-      <code>effacer</code> · <code>reset</code> · <code>thème clair</code>
+      <code>effacer</code> · <code>reset</code> · <code>thème clair</code><br>
+      Après un résultat, enchaînez : <code>plus deux</code>, <code>moins trois</code>, <code>fois quatre</code>…<br>
+      Le micro reste actif pour enchaîner : retapez 🎤 pour l'arrêter.
     </div>
 
     <button class="install-btn" id="installBtn" onclick="installPWA()">
@@ -678,6 +680,14 @@
     let expression = '';
     let isListening = false;
     let recognition = null;
+    let wantListening = false;   // micro maintenu actif jusqu'à nouvel ordre
+    let restartTimer = null;
+    let startAttempts = 0;
+    let errorStreak = 0;
+    let voiceBuffer = '';        // segments finals accumulés d'une même phrase
+    let voiceDebounce = null;
+    let ttsBusyUntil = 0;        // fenêtre pendant laquelle on ignore l'écho TTS
+    let currentUtterance = null;
     let history = JSON.parse(localStorage.getItem('calcHistory') || '[]');
     let currentMode = 'basic';
 
@@ -739,12 +749,16 @@
       expression = '';
       updateDisplay();
       transcriptEl.textContent = '';
+      voiceBuffer = '';
+      clearTimeout(voiceDebounce);
     }
 
     function resetAll() {
       expression = '';
       updateDisplay();
       transcriptEl.textContent = '';
+      voiceBuffer = '';
+      clearTimeout(voiceDebounce);
       history = [];
       localStorage.removeItem('calcHistory');
       renderHistory();
@@ -824,6 +838,44 @@
     }
 
     // === Reconnaissance vocale ===
+    function setListeningUI(on) {
+      voiceBtn.classList.toggle('listening', on);
+      statusDot.classList.toggle('listening', on);
+    }
+
+    function startRecognition() {
+      if (!recognition || !wantListening) return;
+      try {
+        recognition.start();
+      } catch (e) {
+        // « start » appelé pendant une autre session : on retente quelques fois.
+        if (++startAttempts < 5) {
+          clearTimeout(restartTimer);
+          restartTimer = setTimeout(startRecognition, 600);
+        } else {
+          wantListening = false;
+          setListeningUI(false);
+          statusText.textContent = 'Erreur';
+        }
+      }
+    }
+
+    function scheduleVoiceProcess() {
+      clearTimeout(voiceDebounce);
+      // On laisse la phrase se terminer : avec un micro continu, la
+      // reconnaissance découpe les longues phrases en plusieurs segments.
+      voiceDebounce = setTimeout(processVoiceBuffer, 1000);
+    }
+
+    function processVoiceBuffer() {
+      clearTimeout(voiceDebounce);
+      const text = voiceBuffer.trim();
+      voiceBuffer = '';
+      if (!text) return;
+      transcriptEl.textContent = '« ' + text + ' »';
+      processVoiceCommand(text.toLowerCase());
+    }
+
     function initSpeech() {
       const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SpeechRecognition) {
@@ -835,57 +887,102 @@
 
       recognition = new SpeechRecognition();
       recognition.lang = 'fr-FR';
-      recognition.continuous = false;
+      recognition.continuous = true;      // ne coupe plus les longues phrases
       recognition.interimResults = true;
       recognition.maxAlternatives = 1;
 
       recognition.onstart = () => {
         isListening = true;
-        voiceBtn.classList.add('listening');
-        statusDot.classList.add('listening');
+        startAttempts = 0;
+        setListeningUI(true);
         statusText.textContent = 'Écoute...';
-        transcriptEl.textContent = '';
       };
 
       recognition.onend = () => {
         isListening = false;
-        voiceBtn.classList.remove('listening');
-        statusDot.classList.remove('listening');
-        statusText.textContent = 'Prêt';
+        if (wantListening) {
+          // Fin de session automatique (silence) : on relance aussitôt,
+          // tant que l'utilisateur n'a pas retapé le micro.
+          setListeningUI(true);
+          statusText.textContent = 'Écoute...';
+          clearTimeout(restartTimer);
+          restartTimer = setTimeout(() => {
+            if (wantListening) startRecognition();
+          }, 400);
+        } else {
+          setListeningUI(false);
+          const s = statusText.textContent;
+          if (!/refus|Erreur|supporté/.test(s)) statusText.textContent = 'Prêt';
+          processVoiceBuffer();
+        }
       };
 
       recognition.onerror = (e) => {
-        isListening = false;
-        voiceBtn.classList.remove('listening');
-        statusDot.classList.remove('listening');
-        statusText.textContent = e.error === 'not-allowed' ? 'Micro refusé' : 'Erreur';
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+          wantListening = false;
+          setListeningUI(false);
+          statusText.textContent = 'Micro refusé';
+          return;
+        }
+        if (e.error === 'language-not-supported') {
+          wantListening = false;
+          setListeningUI(false);
+          statusText.textContent = 'Langue non supportée';
+          return;
+        }
+        if (e.error === 'network' && ++errorStreak >= 3) {
+          wantListening = false;
+          setListeningUI(false);
+          statusText.textContent = 'Erreur réseau';
+          return;
+        }
+        // « no-speech », « aborted »… : onend relancera l'écoute si besoin.
       };
 
       recognition.onresult = (event) => {
         let interim = '';
-        let final = '';
+        errorStreak = 0; // la reconnaissance fonctionne : on remet le compteur à zéro
 
         for (let i = event.resultIndex; i < event.results.length; i++) {
-          const transcript = event.results[i][0].transcript;
-          if (event.results[i].isFinal) {
-            final += transcript;
+          const res = event.results[i];
+          const txt = res[0].transcript;
+          if (res.isFinal) {
+            const t = txt.trim();
+            // L'écho de la synthèse vocale ne doit pas repartir en boucle.
+            if (!t || Date.now() < ttsBusyUntil) continue;
+            voiceBuffer += (voiceBuffer ? ' ' : '') + t;
           } else {
-            interim += transcript;
+            interim += txt;
           }
         }
 
-        if (interim) transcriptEl.textContent = '« ' + interim + ' »';
-        if (final) {
-          transcriptEl.textContent = '« ' + final + ' »';
-          processVoiceCommand(final.trim().toLowerCase());
+        if (interim) {
+          transcriptEl.textContent = '« ' + (voiceBuffer ? voiceBuffer + ' ' : '') + interim + ' »';
+        } else if (voiceBuffer) {
+          transcriptEl.textContent = '« ' + voiceBuffer + ' »';
         }
+        if (voiceBuffer || interim) scheduleVoiceProcess();
       };
     }
 
     function toggleVoice() {
       if (!recognition) return;
-      if (isListening) recognition.stop();
-      else recognition.start();
+      if (wantListening) {
+        wantListening = false;
+        clearTimeout(restartTimer);
+        processVoiceBuffer();        // on traite ce qui restait en attente
+        if (isListening) {
+          try { recognition.stop(); } catch (e) { /* déjà arrêté */ }
+        } else {
+          setListeningUI(false);
+          statusText.textContent = 'Prêt';
+        }
+      } else {
+        wantListening = true;
+        startAttempts = 0;
+        transcriptEl.textContent = '';
+        startRecognition();
+      }
     }
 
     // === Traitement des commandes vocales ===
@@ -953,10 +1050,14 @@
         'pi': 'Math.PI'
       };
 
-      let processed = text;
+      // « encore plus deux », « on continue, moins trois »…
+      let processed = text.replace(/^(encore\s+|on\s+continue\s*,?\s*|continue\s*,?\s*)+/i, '');
       const sortedNums = Object.keys(numberMap).sort((a, b) => b.length - a.length);
       for (const word of sortedNums) {
-        processed = processed.replace(new RegExp('\\b' + word + '\\b', 'gi'), numberMap[word]);
+        // Le test « non-mot » final remplace le mot-frontière : « zéro »
+        // se termine par « ó », qui n'est pas un caractère de mot — le
+        // motif classique ne le matcherait jamais.
+        processed = processed.replace(new RegExp('\\b' + word + '(?!\\w)', 'gi'), numberMap[word]);
       }
 
       processed = processed
@@ -980,6 +1081,7 @@
 
       processed = processed
         .replace(/\bplus\b/gi, '+')
+        .replace(/\bet\b/gi, '+')   // « cinq et trois » → 5+3, « et deux » → +2 (enchaînement)
         .replace(/\bmoins\b/gi, '-')
         .replace(/\bfois\b/gi, '*')
         .replace(/\bmultiplié par\b/gi, '*')
@@ -988,8 +1090,10 @@
         .replace(/\bdiviser par\b/gi, '/')
         .replace(/\bsur\b/gi, '/')
         .replace(/\bpuissance\b/gi, '**')
-        .replace(/\bélevé à\b/gi, '**')
-        .replace(/\bau carré\b/gi, '**2')
+        // NB : « é », « à »… ne sont pas des caractères de mot : \b ne
+        // matcherait jamais en bordure, d'où (?!\w) à la place.
+        .replace(/élevé à(?!\w)/gi, '**')
+        .replace(/\bau carré(?!\w)/gi, '**2')
         .replace(/\bpourcent\b/gi, '/100')
         .replace(/\bvirgule\b/gi, '.')
         .replace(/\bpoint\b/gi, '.');
@@ -1010,21 +1114,50 @@
       const close = (processed.match(/\)/g) || []).length;
       processed += ')'.repeat(Math.max(0, open - close));
 
-      if (processed) {
+      if (!processed) return;
+
+      // Enchaînement : si la phrase commence par un opérateur et qu'un résultat
+      // est à l'écran, on continue le calcul au lieu de l'écraser.
+      // « plus deux » après 8 → 8+2 → 10.
+      const continuesResult = /^[+\-*/]/.test(processed) &&
+        expression && expression !== 'Erreur';
+
+      if (continuesResult) {
+        // On retire un éventuel opérateur orphelin (« 5+ » + « +2 »).
+        expression = expression.replace(/[+\-*/]+$/, '') + processed;
+        updateDisplay();
+        expressionEl.textContent = expression;
+      } else {
+        // Sans résultat en cours, on n'accepte pas d'expression « orpheline »
+        // commençant par un opérateur (« +2 » → « 2 », « -5 » → « -5 »).
+        if (!expression || expression === 'Erreur') {
+          processed = processed.replace(/^[+\-*/]+/, (m) => (m.includes('-') ? '-' : ''));
+          if (!processed) return;
+        }
         expression = processed;
         updateDisplay();
-        setTimeout(() => calculate(), 250);
+        expressionEl.textContent = '';
       }
+      setTimeout(() => calculate(), 250);
     }
 
     function speak(text) {
-      if ('speechSynthesis' in window) {
-        speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.lang = 'fr-FR';
-        utterance.rate = 1;
-        speechSynthesis.speak(utterance);
-      }
+      if (!('speechSynthesis' in window)) return;
+      speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = 'fr-FR';
+      utterance.rate = 1;
+      // Pendant que la calculatrice parle, la reconnaissance ignore tout :
+      // sans cela l'écho est retranscrit et le calcul repart en boucle.
+      currentUtterance = utterance;
+      ttsBusyUntil = Date.now() + Math.min(8000, 700 + text.length * 120);
+      utterance.onend = () => {
+        if (currentUtterance === utterance) ttsBusyUntil = Date.now() + 400;
+      };
+      utterance.onerror = () => {
+        if (currentUtterance === utterance) ttsBusyUntil = 0;
+      };
+      speechSynthesis.speak(utterance);
     }
 
     // Init
